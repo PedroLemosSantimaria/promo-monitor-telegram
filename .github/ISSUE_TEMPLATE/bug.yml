@@ -1,0 +1,27 @@
+name: 🐞 Problema / erro
+description: Algo não funcionou como esperado
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ⚠️ **Nunca cole aqui** seu api_hash, código de login, número de telefone
+        nem arquivos da pasta `%APPDATA%\PromoMonitor` (eles dão acesso à sua conta).
+  - type: textarea
+    id: what
+    attributes:
+      label: O que aconteceu?
+      description: O que você fez, o que esperava e o que aconteceu.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Mensagem de erro / log
+      description: Se houver, copie o trecho do erro (revise e apague dados pessoais antes).
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Versão do Promo Monitor e do Windows
+      placeholder: "ex: 1.1.0 no Windows 11"

@@ -1,0 +1,18 @@
+# ambientes / build
+.venv/
+.venv-build/
+build/
+dist/
+*.spec
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.zip
+
+# DADOS PESSOAIS: nunca versionar
+*.session
+*.session-journal
+session.dat
+config.json
+*.log
+.env

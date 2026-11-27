@@ -1,0 +1,4 @@
+# faixas (não versões fixas) para funcionar em Python 3.10 até 3.15+
+telethon>=1.40,<2
+pystray>=0.19.5
+Pillow>=11.3
