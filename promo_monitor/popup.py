@@ -33,7 +33,11 @@ class Popup(tk.Toplevel):
         self.attributes("-topmost", True)
         try:
             self.attributes("-alpha", 0.97)
-            self.attributes("-toolwindow", True)    # não aparece no Alt+Tab
+            self.attributes("-toolwindow", True)    # Windows: não aparece no Alt+Tab
+        except tk.TclError:
+            pass
+        try:
+            self.attributes("-type", "notification")  # Linux/X11: tratado como notificação
         except tk.TclError:
             pass
         self.configure(bg=ACCENT)

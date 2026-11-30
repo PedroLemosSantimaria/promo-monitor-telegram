@@ -16,11 +16,13 @@ from typing import Callable
 
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
+from telethon.tl.functions.account import UpdateStatusRequest
 from telethon.tl.types import Channel, Chat
+from telethon.utils import get_peer_id
 
 from . import __version__, config, notifier
 from .config import Config
-from .matcher import Deduplicator, Matcher, first_url
+from .matcher import Matcher, PromoDeduplicator, SeenMessages, first_url
 
 log = logging.getLogger(__name__)
 
@@ -44,14 +46,18 @@ class Monitor(threading.Thread):
         self.client: TelegramClient | None = None
         self.connected = False
         self.matcher = Matcher(cfg.rules)
-        self.dedup = Deduplicator()
+        self.dedup = PromoDeduplicator(cfg.dedupe_minutes)
+        self.seen = SeenMessages()
         self.chat_filter: set[int] = set(cfg.chats)
+        # cache local dos grupos: o aviso sai sem precisar consultar o Telegram
+        self.chat_info: dict[int, tuple[str, str | None, int | None]] = {}
 
     # ---------- chamado pela GUI (outra thread) ----------
     def reload(self, cfg: Config) -> None:
         self.cfg = cfg
         self.matcher = Matcher(cfg.rules)        # troca atômica de referência
         self.chat_filter = set(cfg.chats)
+        self.dedup.set_window(cfg.dedupe_minutes)
 
     def call(self, coro, timeout: float = 60):
         return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout)
@@ -76,6 +82,11 @@ class Monitor(threading.Thread):
 
     async def _main(self) -> None:
         self.emit("status", {"text": "Conectando ao Telegram…", "ok": None})
+        try:
+            import cryptg  # noqa: F401  (criptografia nativa: decifra mensagens bem mais rápido)
+            log.info("cryptg ativo")
+        except ImportError:
+            log.warning("cryptg não instalado: usando criptografia em Python puro (mais lenta)")
         self.client = TelegramClient(
             StringSession(config.load_session()), self.cfg.api_id, self.cfg.api_hash,
             device_model="Promo Monitor", app_version=__version__,
@@ -88,16 +99,51 @@ class Monitor(threading.Thread):
         )
         config.save_session(self.client.session.save())   # criptografado
         me = await self.client.get_me()
-        # aquece o cache de entidades: evita chamadas de rede ao receber mensagens
-        await self.client.get_dialogs(limit=None)
 
+        # handlers ANTES de carregar a lista de grupos: nada se perde na inicialização
         self.client.add_event_handler(self._on_message, events.NewMessage())
         self.client.add_event_handler(self._on_message, events.MessageEdited())
         self.connected = True
         self.emit("status", {"text": f"Monitorando como {me.first_name}", "ok": True})
+        asyncio.create_task(self._load_chat_cache())
+        asyncio.create_task(self._keep_online_loop())
         await self.client.run_until_disconnected()
         self.connected = False
         self.emit("status", {"text": "Desconectado", "ok": False})
+
+    def _remember_chat(self, chat) -> tuple[str, str | None, int | None]:
+        title = getattr(chat, "title", None) or "?"
+        username = getattr(chat, "username", None)
+        channel_id = chat.id if isinstance(chat, Channel) else None
+        info = (title, username, channel_id)
+        try:
+            self.chat_info[get_peer_id(chat)] = info
+        except Exception:
+            pass
+        return info
+
+    async def _load_chat_cache(self) -> None:
+        try:
+            async for d in self.client.iter_dialogs():
+                if isinstance(d.entity, (Channel, Chat)):
+                    self._remember_chat(d.entity)
+        except Exception as e:
+            log.warning("Falha ao carregar grupos: %s", type(e).__name__)
+
+    async def _keep_online_loop(self) -> None:
+        """Modo baixa latência: o Telegram prioriza entregar mensagens a sessões online."""
+        was_on = False
+        while self.client.is_connected():
+            on = self.cfg.keep_online
+            try:
+                if on:
+                    await self.client(UpdateStatusRequest(offline=False))
+                elif was_on:
+                    await self.client(UpdateStatusRequest(offline=True))
+            except Exception as e:
+                log.debug("UpdateStatus: %s", type(e).__name__)
+            was_on = on
+            await asyncio.sleep(45)
 
     async def _on_message(self, event) -> None:
         t0 = time.perf_counter()
@@ -111,45 +157,54 @@ class Monitor(threading.Thread):
         matches = self.matcher.match(text)
         if not matches:
             return
+        # edição de uma mensagem que já gerou aviso: ignora
+        if not self.seen.add(event.chat_id, event.id):
+            return
+        price = next((p for _, p in matches if p is not None), None)
+        repeat = self.cfg.dedupe_enabled and self.dedup.is_repeat(text, price)
 
-        chat = event.chat or await event.get_chat()
-        chat_title = getattr(chat, "title", None) or "?"
-        tg_link = self._message_link(chat, event.id)
+        info = self.chat_info.get(event.chat_id)
+        if info is None:
+            chat = event.chat or await event.get_chat()
+            info = self._remember_chat(chat)
+        chat_title, username, channel_id = info
+        tg_link = self._message_link(username, channel_id, event.id)
         product_link = first_url(text)
         click = (product_link or tg_link) if self.cfg.open_product_link else (tg_link or product_link)
-        delay = (datetime.now(timezone.utc) - event.message.date).total_seconds()
+        sent = event.message.edit_date or event.message.date
+        delay = (datetime.now(timezone.utc) - sent).total_seconds()
         first_line = next((l.strip() for l in text.splitlines() if l.strip()), text)[:180]
 
-        for rule, price in matches:
-            if self.dedup.seen(rule.id, text):
-                continue
-            price_txt = f" — {fmt_price(price)}" if price else ""
-            title = f"🔔 {rule.name}{price_txt}"
-            # 1º o aviso no PC (vai direto para a fila da GUI, sem rede)
-            self.emit("match", {
-                "time": datetime.now().strftime("%H:%M:%S"),
-                "chat": chat_title, "rule": rule.name, "price": price, "title": title,
-                "first_line": first_line, "text": text, "click": click,
-                "tg_link": tg_link, "product_link": product_link,
-                "delay": max(delay, 0.0), "proc_ms": (time.perf_counter() - t0) * 1000,
-            })
-            if self.cfg.ntfy_topic:
-                asyncio.create_task(notifier.notify_phone(
-                    self.cfg.ntfy_topic, title, f"{first_line}\n📢 {chat_title}", click))
+        # um único aviso por mensagem, mesmo que ela combine com vários alertas
+        rule_names = ", ".join(dict.fromkeys(r.name for r, _ in matches))
+        price_txt = f" — {fmt_price(price)}" if price else ""
+        title = f"🔔 {rule_names}{price_txt}"
+        # 1º o aviso no PC (fila da GUI, sem rede)
+        self.emit("match", {
+            "time": datetime.now().strftime("%H:%M:%S"),
+            "chat": chat_title, "rule": rule_names, "price": price, "title": title,
+            "first_line": first_line, "text": text, "click": click,
+            "tg_link": tg_link, "product_link": product_link,
+            "delay": max(delay, 0.0), "proc_ms": (time.perf_counter() - t0) * 1000,
+            "repeat": repeat,
+        })
+        if self.cfg.ntfy_topic and not repeat:
+            asyncio.create_task(notifier.notify_phone(
+                self.cfg.ntfy_topic, title, f"{first_line}\n📢 {chat_title}", click))
 
     @staticmethod
-    def _message_link(chat, msg_id: int) -> str | None:
-        username = getattr(chat, "username", None)
+    def _message_link(username: str | None, channel_id: int | None, msg_id: int) -> str | None:
         if username:
             return f"https://t.me/{username}/{msg_id}"
-        if isinstance(chat, Channel):            # supergrupo/canal privado
-            return f"https://t.me/c/{chat.id}/{msg_id}"
+        if channel_id:                           # supergrupo/canal privado
+            return f"https://t.me/c/{channel_id}/{msg_id}"
         return None
 
     async def list_chats(self) -> list[dict]:
         out = []
         async for d in self.client.iter_dialogs():
             if isinstance(d.entity, (Channel, Chat)):
+                self._remember_chat(d.entity)
                 kind = "Canal" if getattr(d.entity, "broadcast", False) else "Grupo"
                 out.append({"id": d.id, "title": d.name, "kind": kind})
         return out

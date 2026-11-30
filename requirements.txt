@@ -2,3 +2,7 @@
 telethon>=1.40,<2
 pystray>=0.19.5
 Pillow>=11.3
+# criptografia nativa do Telegram: decifra as mensagens bem mais rápido (menos atraso)
+cryptg>=0.5; python_version >= "3.11"
+# Linux: guarda a sessão no chaveiro do sistema (GNOME Keyring / KWallet)
+keyring>=25; sys_platform == "linux"
