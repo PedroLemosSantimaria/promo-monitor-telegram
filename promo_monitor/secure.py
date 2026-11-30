@@ -1,8 +1,10 @@
-"""Criptografia dos dados sensíveis (api_hash e sessão do Telegram).
+"""Proteção dos dados sensíveis (api_hash e sessão do Telegram).
 
-No Windows usa o DPAPI: os dados só podem ser lidos pelo MESMO usuário do
-Windows, no MESMO computador. Copiar a pasta para outro PC não dá acesso à conta.
-Em outros sistemas cai para base64 (apenas ofuscação) e avisa no log.
+- Windows: DPAPI. Só o MESMO usuário do Windows, no MESMO PC, consegue ler.
+- Linux/macOS: chaveiro do sistema (GNOME Keyring, KWallet, Keychain) via `keyring`;
+  o arquivo em disco guarda só uma referência ("keyring:<nome>").
+- Sem chaveiro disponível: base64 em arquivo com permissão 600 (só o seu usuário lê)
+  e um aviso no log.
 """
 from __future__ import annotations
 
@@ -59,21 +61,48 @@ else:
     PREFIX = "plain:"
 
 
-def protect(text: str) -> str:
+_KEYRING_SERVICE = "PromoMonitor"
+
+
+def _keyring():
+    if sys.platform == "win32":
+        return None
+    try:
+        import keyring
+        from keyring.backends import fail
+        kr = keyring.get_keyring()
+        if isinstance(kr, fail.Keyring) or "chainer" in type(kr).__module__ and not kr.backends:
+            return None
+        return keyring
+    except Exception:
+        return None
+
+
+def protect(text: str, name: str = "") -> str:
     if not text:
         return ""
-    if PREFIX == "plain:":
-        log.warning("Sem DPAPI neste sistema: dados sensíveis só ofuscados (base64).")
+    if PREFIX == "plain:" and name:
+        kr = _keyring()
+        if kr is not None:
+            try:
+                kr.set_password(_KEYRING_SERVICE, name, text)
+                return f"keyring:{name}"
+            except Exception as e:
+                log.warning("Chaveiro do sistema indisponível (%s); usando arquivo protegido.", type(e).__name__)
+        log.warning("Sem chaveiro do sistema: dado sensível salvo em arquivo com permissão restrita (600).")
     return PREFIX + base64.b64encode(_protect(text.encode("utf-8"))).decode("ascii")
 
 
-def unprotect(value: str) -> str:
+def unprotect(value: str, name: str = "") -> str:
     """Retorna '' se não conseguir decifrar (outro usuário/PC, arquivo corrompido)."""
     if not value:
         return ""
     try:
-        prefix, _, b64 = value.partition(":")
-        raw = base64.b64decode(b64)
+        prefix, _, rest = value.partition(":")
+        if prefix == "keyring":
+            kr = _keyring()
+            return (kr.get_password(_KEYRING_SERVICE, rest) or "") if kr else ""
+        raw = base64.b64decode(rest)
         if prefix == "dpapi":
             if sys.platform != "win32":
                 return ""
@@ -83,3 +112,13 @@ def unprotect(value: str) -> str:
     except Exception as e:
         log.warning("Não foi possível decifrar um dado salvo: %s", type(e).__name__)
     return ""
+
+
+def forget(name: str) -> None:
+    """Apaga o segredo do chaveiro do sistema (se estiver lá)."""
+    kr = _keyring()
+    if kr is not None:
+        try:
+            kr.delete_password(_KEYRING_SERVICE, name)
+        except Exception:
+            pass

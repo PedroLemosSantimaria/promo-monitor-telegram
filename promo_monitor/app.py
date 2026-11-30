@@ -188,14 +188,16 @@ class App:
         self._tray_hint_shown = False
 
         root.title(f"Promo Monitor {__version__}")
-        root.geometry("1000x740")
-        root.minsize(800, 600)
+        root.geometry(f"1000x{min(780, root.winfo_screenheight() - 90)}")
+        root.minsize(800, 520)
         self._set_icon()
 
         top = ttk.Frame(root, padding=(10, 8))
         top.pack(fill="x")
         self.status = ttk.Label(top, text="● Desconectado", foreground="gray", font=("Segoe UI", 10, "bold"))
         self.status.pack(side="left")
+        self.last_delay = ttk.Label(top, text="", foreground="gray")
+        self.last_delay.pack(side="left", padx=12)
         self.btn_connect = ttk.Button(top, text="Conectar", command=self.connect)
         self.btn_connect.pack(side="right")
         ttk.Button(top, text="Testar aviso", command=self.test_notification).pack(side="right", padx=6)
@@ -209,10 +211,10 @@ class App:
 
         self.refresh_rules()
         self._start_tray()
-        root.after(30, self._pump)
+        root.after(15, self._pump)
         root.protocol("WM_DELETE_WINDOW", self._on_close_button)
-        if start_minimized and self.tray:
-            root.withdraw()
+        if start_minimized:
+            root.iconify() if not (winutil.IS_WIN and self.tray) else root.withdraw()
         if self.cfg.api_id and self.cfg.api_hash:
             root.after(300, self.connect)
         else:
@@ -246,7 +248,16 @@ class App:
         self.root.focus_force()
 
     def _on_close_button(self):
-        if self.cfg.close_to_tray and self.tray:
+        if self.cfg.close_to_tray and not winutil.IS_WIN:
+            # no Linux nem todo ambiente mostra ícone na bandeja: minimiza para a barra de tarefas
+            self.root.iconify()
+            if not self._tray_hint_shown:
+                self._tray_hint_shown = True
+                self.popups.show("Promo Monitor continua rodando",
+                                 "A janela foi minimizada e segue monitorando. "
+                                 "Para fechar de vez, desmarque a opção em Configurações → Aplicativo.",
+                                 seconds=8, sound=False)
+        elif self.cfg.close_to_tray and self.tray:
             self.root.withdraw()
             if not self._tray_hint_shown:
                 self._tray_hint_shown = True
@@ -282,14 +293,14 @@ class App:
         self.tv_rules = tv
         for txt, cmd in (("+ Novo alerta", self.add_rule), ("Editar", self.edit_rule),
                          ("Ativar/Desativar", self.toggle_rule), ("Excluir", self.del_rule)):
-            ttk.Button(bf, text=txt, command=cmd, width=22).pack(pady=3)
+            ttk.Button(bf, text=txt, command=cmd, width=17).pack(pady=3)
         return f
 
     def _tab_history(self, nb):
         f = ttk.Frame(nb, padding=8)
         cols = ("time", "rule", "price", "chat", "delay", "text")
         tv = ttk.Treeview(f, columns=cols, show="headings")
-        for c, t, w in (("time", "Hora", 70), ("rule", "Alerta", 130), ("price", "Preço", 100),
+        for c, t, w in (("time", "Hora", 70), ("rule", "Alerta", 170), ("price", "Preço", 100),
                         ("chat", "Grupo", 160), ("delay", "Atraso", 70), ("text", "Mensagem", 400)):
             tv.heading(c, text=t)
             tv.column(c, width=w, stretch=(c == "text"))
@@ -300,6 +311,7 @@ class App:
         tv.pack(side="left", fill="both", expand=True)
         sb.pack(side="left", fill="y")
         tv.bind("<Double-1>", lambda e: self._open_history())
+        tv.tag_configure("repeat", foreground="#999999")
         self.tv_hist = tv
         ttk.Button(bf, text="Abrir link da loja", width=20, command=lambda: self._open_history("product")).pack(pady=3)
         ttk.Button(bf, text="Abrir no Telegram", width=20, command=lambda: self._open_history("tg")).pack(pady=3)
@@ -328,8 +340,30 @@ class App:
         self._update_chats_info()
         return f
 
+    def _scrollable(self, nb):
+        """Frame com barra de rolagem (a aba de configurações não cabe em telas pequenas)."""
+        wrap = ttk.Frame(nb)
+        bg = ttk.Style().lookup("TFrame", "background") or None
+        canvas = tk.Canvas(wrap, highlightthickness=0, bd=0, background=bg)
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
+        inner = ttk.Frame(canvas, padding=(12, 8))
+        win = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.configure(yscrollcommand=sb.set)
+        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win, width=e.width))
+        canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        def wheel(e):
+            if inner.winfo_height() > canvas.winfo_height():
+                step = -1 if (getattr(e, "num", 0) == 4 or getattr(e, "delta", 0) > 0) else 1
+                canvas.yview_scroll(step, "units")
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            wrap.bind_all(seq, lambda e: wheel(e) if self.nb.index("current") == 3 else None, add="+")
+        return wrap, inner
+
     def _tab_settings(self, nb):
-        outer = ttk.Frame(nb, padding=(12, 8))
+        wrap, outer = self._scrollable(nb)
         outer.columnconfigure(0, weight=1)
 
         # --- Telegram
@@ -374,29 +408,46 @@ class App:
         self.e_ntfy.insert(0, self.cfg.ntfy_topic)
         self.e_ntfy.grid(row=4, column=1, sticky="w", pady=(8, 0), padx=6)
         ttk.Button(nt, text="Gerar tópico aleatório", command=self._gen_topic).grid(row=4, column=2, sticky="w", pady=(8, 0))
-        ttk.Label(nt, text="Opcional: instale o app ntfy no celular e assine o mesmo tópico. Quem souber o nome\n"
-                           "do tópico consegue ler os avisos, por isso use o botão para gerar um nome aleatório.",
+        ttk.Label(nt, text="Opcional: assine o mesmo tópico no app ntfy do celular. Use um nome aleatório (botão).",
                   foreground="gray", justify="left").grid(row=5, column=0, columnspan=3, sticky="w")
+
+        # --- repetidas e velocidade
+        dd = ttk.LabelFrame(outer, text="Promoções repetidas e velocidade", padding=10)
+        dd.grid(row=2, column=0, sticky="ew", pady=(0, 6))
+        rowf = ttk.Frame(dd)
+        rowf.grid(row=0, column=0, sticky="w")
+        self.v_dedupe = tk.BooleanVar(value=self.cfg.dedupe_enabled)
+        ttk.Checkbutton(rowf, text="Não repetir a mesma promoção (mesmo produto e preço, em qualquer grupo) por",
+                        variable=self.v_dedupe).pack(side="left")
+        self.v_dedupe_min = tk.IntVar(value=self.cfg.dedupe_minutes)
+        ttk.Spinbox(rowf, from_=1, to=1440, width=5, textvariable=self.v_dedupe_min).pack(side="left", padx=4)
+        ttk.Label(rowf, text="min").pack(side="left")
+        ttk.Label(dd, text="Se o preço baixar, você é avisado de novo. As repetidas aparecem em Encontrados marcadas como (repetida).",
+                  foreground="gray").grid(row=1, column=0, sticky="w")
+        self.v_online = tk.BooleanVar(value=self.cfg.keep_online)
+        ttk.Checkbutton(dd, text="Modo baixa latência: manter a conta online (seus contatos verão você \"online\")",
+                        variable=self.v_online).grid(row=2, column=0, sticky="w", pady=(4, 0))
 
         # --- app
         ap = ttk.LabelFrame(outer, text="Aplicativo", padding=10)
-        ap.grid(row=2, column=0, sticky="ew")
+        ap.grid(row=3, column=0, sticky="ew")
         self.v_tray = tk.BooleanVar(value=self.cfg.close_to_tray)
-        ttk.Checkbutton(ap, text="Ao fechar a janela, continuar rodando na bandeja",
+        ttk.Checkbutton(ap, text="Ao fechar a janela, continuar rodando " + ("na bandeja" if winutil.IS_WIN else "(minimizado)"),
                         variable=self.v_tray).grid(row=0, column=0, sticky="w")
         self.v_autostart = tk.BooleanVar(value=winutil.get_autostart())
-        cb = ttk.Checkbutton(ap, text="Iniciar junto com o Windows (minimizado)", variable=self.v_autostart)
+        sysname = "Windows" if winutil.IS_WIN else "sistema"
+        cb = ttk.Checkbutton(ap, text=f"Iniciar junto com o {sysname} (minimizado)", variable=self.v_autostart)
         cb.grid(row=1, column=0, sticky="w")
         if not winutil.autostart_supported():
             cb.state(["disabled"])
-            cb.config(text="Iniciar junto com o Windows (disponível na versão .exe)")
+            cb.config(text=f"Iniciar junto com o {sysname} (disponível na versão baixada do GitHub)")
         ttk.Button(ap, text="Salvar configurações", command=self.save_settings).grid(row=2, column=0, sticky="w", pady=(6, 0))
 
-        ttk.Label(outer, text=f"Privacidade: suas chaves e a sessão do Telegram ficam só neste PC, criptografadas "
-                              f"com a conta do Windows.\nNada é enviado a terceiros (exceto o aviso ao ntfy, se você ativar). "
-                              f"Pasta de dados: {data_dir()}",
-                  foreground="gray", justify="left").grid(row=3, column=0, sticky="w", pady=(8, 0))
-        return outer
+        how = "criptografadas com a conta do Windows" if winutil.IS_WIN else "no chaveiro do sistema"
+        ttk.Label(outer, text=f"Privacidade: suas chaves e a sessão do Telegram ficam só neste computador, {how}. "
+                              f"Nada é enviado a terceiros\n(exceto o aviso ao ntfy, se você ativar). Pasta de dados: {data_dir()}",
+                  foreground="gray", justify="left").grid(row=4, column=0, sticky="w", pady=(6, 0))
+        return wrap
 
     def _popup_secs(self) -> int:
         try:
@@ -508,8 +559,10 @@ class App:
         self.history.insert(0, d)
         del self.history[500:]
         short = " ".join(d["text"].split())[:200]
+        rule = ("(repetida) " if d.get("repeat") else "") + d["rule"]
         self.tv_hist.insert("", 0, iid=str(id(d)), values=(
-            d["time"], d["rule"], _fmt_price(d["price"]), d["chat"], f'{d["delay"]:.1f}s', short))
+            d["time"], rule, _fmt_price(d["price"]), d["chat"], f'{d["delay"]:.1f}s', short),
+            tags=("repeat",) if d.get("repeat") else ())
         kids = self.tv_hist.get_children()
         if len(kids) > 500:
             self.tv_hist.delete(*kids[500:])
@@ -546,6 +599,12 @@ class App:
         self.cfg.popup_seconds = self._popup_secs()
         self.cfg.open_product_link = self.v_product.get()
         self.cfg.close_to_tray = self.v_tray.get()
+        self.cfg.dedupe_enabled = self.v_dedupe.get()
+        try:
+            self.cfg.dedupe_minutes = max(1, int(self.v_dedupe_min.get()))
+        except (tk.TclError, ValueError):
+            pass
+        self.cfg.keep_online = self.v_online.get()
         self.cfg.save()
         try:
             winutil.set_autostart(self.v_autostart.get())
@@ -630,7 +689,9 @@ class App:
             while True:
                 kind, d = self.events.get_nowait()
                 if kind == "match":
-                    if self.cfg.popup_enabled:
+                    if d.get("repeat"):
+                        pass                                  # só registra no histórico
+                    elif self.cfg.popup_enabled:
                         self.popups.show(d["title"], d["first_line"],
                                          footer=f"📢 {d['chat']} · {d['time']}",
                                          url=d["click"], tg_url=d["tg_link"],
@@ -638,6 +699,8 @@ class App:
                     elif self.cfg.sound:
                         winutil.play_sound(self.root)
                     self._add_history(d)
+                    if not d.get("repeat"):
+                        self.last_delay.config(text=f"último aviso: {d['delay']:.1f}s após a postagem")
                 elif kind == "status":
                     color = {True: "#1a9b3c", False: "#c0392b", None: "#b9770e"}[d["ok"]]
                     self.status.config(text=f"● {d['text']}", foreground=color)
@@ -655,7 +718,7 @@ class App:
             pass
         except Exception:
             log.exception("erro na interface")
-        self.root.after(30, self._pump)
+        self.root.after(15, self._pump)
 
 
 def _setup_logging():

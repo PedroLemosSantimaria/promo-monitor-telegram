@@ -4,7 +4,6 @@ Não depende do Telegram nem da interface, para poder ser testada isoladamente.
 """
 from __future__ import annotations
 
-import hashlib
 import re
 import time
 import unicodedata
@@ -159,19 +158,96 @@ class Matcher:
         return out
 
 
-class Deduplicator:
-    """Evita notificar a mesma promo repostada em vários grupos / editada."""
+# ---------------------------------------------------------------- promoções repetidas
+# palavras que não ajudam a identificar o produto
+_STOPWORDS = frozenset("""
+de da do das dos e o a os as em no na nos nas por para pra com sem um uma ao aos ou se
+r rs off promo promocao promocoes oferta ofertas cupom cupons desconto descontos link links aqui
+compre comprar frete gratis gratuito loja lojas vendido vendida entregue entrega via apenas so
+hoje agora corre corra rapido esgota esgotando ate menor preco precos historico valor pix vista
+parcelado parcelas juros novo nova top imperdivel baixou caiu saiu volta voltou mais confira
+de por segue veja abaixo acima clique clica pelo pela app site ja
+""".split())
+# especificações comuns que aparecem em muitos produtos diferentes (não identificam o modelo)
+_SPEC_RE = re.compile(
+    r"^(\d+(gb|tb|mb|hz|mhz|ghz|w|mm|cm|pol|v|mah|k|p|fps|ms|rpm|x)"
+    r"|ddr\d|gddr\d\w*|am\d|lga\d+|usb\d*|pcie\d*|gen\d|wifi\d*|bt\d*|m2|nvme\d*)$"
+)
+_PRICE_STRIP_RE = re.compile(r"r\$\s*[\d.,]+")
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
-    def __init__(self, window_s: float = 900):
-        self.window = window_s
-        self._seen: dict[str, float] = {}
 
-    def seen(self, rule_id: str, text: str) -> bool:
+def fingerprint(text: str) -> tuple[frozenset, frozenset]:
+    """(palavras relevantes, códigos de modelo) da mensagem, sem links, preços e emojis."""
+    t = normalize(URL_RE.sub(" ", text or ""))[:600]
+    t = _PRICE_STRIP_RE.sub(" ", t)
+    t = re.sub(r"\d+\s?%", " ", t)
+    words = {w for w in _TOKEN_RE.findall(t) if len(w) >= 2 and w not in _STOPWORDS}
+    models = frozenset(
+        w for w in words
+        if any(c.isdigit() for c in w) and len(w) >= 3 and not _SPEC_RE.match(w)
+    )
+    return frozenset(words), models
+
+
+def _fuzzy_hits(small, big) -> int:
+    """quantos itens de `small` aparecem em `big` (aceita prefixo: a520 ~ a520m)."""
+    return sum(1 for x in small if any(x.startswith(y) or y.startswith(x) for y in big))
+
+
+def same_promo(fa, fb, pa: float | None, pb: float | None) -> bool:
+    words_a, models_a = fa
+    words_b, models_b = fb
+    if len(words_a) < 2 or len(words_b) < 2:
+        return False
+    # preço diferente (> 3%) = é outra oferta (ou baixou o preço): avisa de novo
+    if pa is not None and pb is not None and abs(pa - pb) > 0.03 * min(pa, pb):
+        return False
+    # os dois citam modelos: precisam ser os mesmos (b550m != a520m, 4060 != 4070)
+    if models_a and models_b:
+        small, big = (models_a, models_b) if len(models_a) <= len(models_b) else (models_b, models_a)
+        if _fuzzy_hits(small, big) / len(small) < 0.5:
+            return False
+    small, big = (words_a, words_b) if len(words_a) <= len(words_b) else (words_b, words_a)
+    return len(small & big) / len(small) >= 0.6
+
+
+class PromoDeduplicator:
+    """Reconhece a mesma promoção repostada (no mesmo grupo ou em outros),
+    mesmo com texto, emojis e links de afiliado diferentes."""
+
+    def __init__(self, window_minutes: float = 60):
+        self.window = window_minutes * 60
+        self._items: list[tuple[float, tuple, float | None]] = []
+
+    def set_window(self, minutes: float) -> None:
+        self.window = max(1.0, minutes) * 60
+
+    def is_repeat(self, text: str, price: float | None) -> bool:
         now = time.monotonic()
-        if len(self._seen) > 2000:
-            self._seen = {k: t for k, t in self._seen.items() if now - t < self.window}
-        body = normalize(URL_RE.sub("", text))[:300]
-        key = rule_id + hashlib.md5(body.encode()).hexdigest()
-        last = self._seen.get(key)
-        self._seen[key] = now
-        return last is not None and now - last < self.window
+        self._items = [it for it in self._items if now - it[0] < self.window][-3000:]
+        fp = fingerprint(text)
+        for _, other_fp, other_price in self._items:
+            if same_promo(fp, other_fp, price, other_price):
+                return True
+        self._items.append((now, fp, price))
+        return False
+
+
+class SeenMessages:
+    """Mensagens já tratadas (evita avisar de novo quando o grupo EDITA a mensagem)."""
+
+    def __init__(self, maxlen: int = 5000):
+        self._seen: dict[tuple[int, int], None] = {}
+        self.maxlen = maxlen
+
+    def add(self, chat_id: int, msg_id: int) -> bool:
+        """True se é nova."""
+        key = (chat_id, msg_id)
+        if key in self._seen:
+            return False
+        self._seen[key] = None
+        if len(self._seen) > self.maxlen:
+            for k in list(self._seen)[: self.maxlen // 5]:
+                del self._seen[k]
+        return True

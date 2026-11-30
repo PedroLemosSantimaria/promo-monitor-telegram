@@ -19,6 +19,8 @@ def data_dir() -> Path:
     base = os.environ.get("APPDATA") if sys.platform == "win32" else None
     d = Path(base) / "PromoMonitor" if base else Path.home() / ".promo_monitor"
     d.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(d, 0o700)               # só o próprio usuário acessa a pasta
     return d
 
 
@@ -31,6 +33,8 @@ _OLD_SQLITE_SESSION = data_dir() / "telegram"      # versões antigas (arquivo .
 def _write_atomic(path: Path, text: str) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(text, "utf-8")
+    if os.name == "posix":
+        os.chmod(tmp, 0o600)
     tmp.replace(path)
 
 
@@ -45,6 +49,9 @@ class Config:
     sound: bool = True
     open_product_link: bool = True
     close_to_tray: bool = True
+    dedupe_enabled: bool = True         # não repetir a mesma promoção
+    dedupe_minutes: int = 60            # ...dentro desta janela de tempo
+    keep_online: bool = False           # baixa latência: mantém a conta "online"
     rules: list[Rule] = field(default_factory=list)
 
     @classmethod
@@ -61,14 +68,14 @@ class Config:
         enc_hash = d.pop("api_hash_enc", "")
         known = {k: v for k, v in d.items() if k in cls.__dataclass_fields__}
         cfg = cls(**known, rules=rules)
-        cfg.api_hash = secure.unprotect(enc_hash) if enc_hash else plain_hash
+        cfg.api_hash = secure.unprotect(enc_hash, "api_hash") if enc_hash else plain_hash
         if plain_hash:
             cfg.save()                                # migra para o formato criptografado
         return cfg
 
     def save(self) -> None:
         d = {k: getattr(self, k) for k in self.__dataclass_fields__ if k not in ("rules", "api_hash")}
-        d["api_hash_enc"] = secure.protect(self.api_hash)
+        d["api_hash_enc"] = secure.protect(self.api_hash, "api_hash")
         d["rules"] = [r.to_dict() for r in self.rules]
         _write_atomic(CONFIG_FILE, json.dumps(d, ensure_ascii=False, indent=2))
 
@@ -76,7 +83,7 @@ class Config:
 # ------------------------------------------------------------ sessão do Telegram
 def load_session() -> str:
     if SESSION_FILE.exists():
-        return secure.unprotect(SESSION_FILE.read_text("ascii").strip())
+        return secure.unprotect(SESSION_FILE.read_text("ascii").strip(), "session")
     old = _OLD_SQLITE_SESSION.with_suffix(".session")
     if old.exists():                                   # migra sessão antiga
         try:
@@ -95,9 +102,10 @@ def load_session() -> str:
 
 def save_session(string: str) -> None:
     if string:
-        _write_atomic(SESSION_FILE, secure.protect(string))
+        _write_atomic(SESSION_FILE, secure.protect(string, "session"))
 
 
 def delete_session() -> None:
     SESSION_FILE.unlink(missing_ok=True)
+    secure.forget("session")
     _OLD_SQLITE_SESSION.with_suffix(".session").unlink(missing_ok=True)
